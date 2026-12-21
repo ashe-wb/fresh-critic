@@ -1,0 +1,28 @@
+{
+  "defaultMode": "auto",
+  "defaultReviewer": "frontier",
+  "maxRounds": 1,
+  "deepModel": "anthropic/claude-opus-4-6",
+  "deepLabel": "Claude-Opus",
+  "deepThinkingLevel": "high",
+  "presets": {
+    "frontier": {
+      "spec": "google/gemini-2.5-pro",
+      "label": "Gemini-Pro",
+      "coresident": true,
+      "inlineChars": 120000
+    },
+    "claude": {
+      "spec": "anthropic/claude-sonnet-4-6",
+      "label": "Claude-Sonnet",
+      "coresident": true,
+      "inlineChars": 120000
+    },
+    "opus": {
+      "spec": "anthropic/claude-opus-4-6",
+      "label": "Claude-Opus",
+      "coresident": true,
+      "inlineChars": 120000
+    }
+  }
+}

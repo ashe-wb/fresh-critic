@@ -1,0 +1,32 @@
+{
+  "defaultMode": "auto",
+  "defaultReviewer": "muse",
+  "maxRounds": 1,
+  "deepModel": "sushi/STRML/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+  "deepLabel": "DeepSeek-1214",
+  "deepThinkingLevel": "medium",
+  "switchboard": {
+    "url": "http://127.0.0.1:8090",
+    "providers": ["llama", "splash", "sushi"]
+  },
+  "presets": {
+    "muse": {
+      "spec": "splash/muse-glimmer-1.5-30b-auditor",
+      "label": "Muse-30B",
+      "coresident": true,
+      "inlineChars": 36000
+    },
+    "daisy": {
+      "spec": "splash/radixark-daisyrose-27b-q8_0",
+      "label": "DaisyRose-27B",
+      "coresident": false,
+      "inlineChars": 120000
+    },
+    "deepseek": {
+      "spec": "sushi/STRML/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      "label": "DeepSeek-1214",
+      "coresident": false,
+      "inlineChars": 120000
+    }
+  }
+}

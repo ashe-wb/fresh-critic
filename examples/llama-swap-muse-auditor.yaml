@@ -1,0 +1,29 @@
+# Example llama-swap (Splash) entry for a co-resident 30B adversarial auditor
+# running alongside a ~55 GiB main model on a 96 GiB Apple Silicon Mac (ram pool: 88 GiB).
+#
+# Key settings:
+# - --language-only skips the vision encoder to save RAM
+# - --thinking-token-budget 6144 prevents adversarial <think> spirals/truncations
+# - --max-memory 24G caps wired Metal usage (~18 GiB delta on UD-Q4_K_XL + DFlash2)
+# - capacities.ram: 24 lets llama-swap keep both models resident (57 + 24 = 81 <= 88 GiB)
+models:
+  "muse-glimmer-1.5-30b-auditor":
+    name: "Muse Glimmer 1.5 30B UD-Q4_K_XL (Co-Resident Auditor)"
+    unlisted: true
+    useModelName: "muse-glimmer-1.5-30b-auditor"
+    cmd: |
+      splash serve
+      --model-dir /path/to/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf
+      --model local/model
+      --served-model-name muse-glimmer-1.5-30b-auditor --announce-served-name --port ${PORT}
+      --max-context 32768 --kv-format bf16 --offline --language-only
+      --thinking-token-budget 6144 --max-memory 24G
+    checkEndpoint: /v1/models
+    filters:
+      setParams:
+        temperature?: 1.0
+        top_p?: 0.95
+        top_k?: 64
+        min_p?: 0.0
+    capacities:
+      ram: 24

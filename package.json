@@ -1,0 +1,42 @@
+{
+  "name": "fresh-critic",
+  "version": "1.0.0",
+  "description": "Fresh-context adversarial code reviewer and deep architect extension for Pi and OMP — supports co-resident local auditors and cloud/frontier reviewers.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "omp-extension",
+    "code-review",
+    "adversarial-audit",
+    "local-llm"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashe-wb/fresh-critic.git"
+  },
+  "homepage": "https://github.com/ashe-wb/fresh-critic#readme",
+  "bugs": {
+    "url": "https://github.com/ashe-wb/fresh-critic/issues"
+  },
+  "files": [
+    "extensions/",
+    "examples/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --experimental-vm-modules scripts/smoke-test.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/pi/fresh-critic.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
