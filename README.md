@@ -26,7 +26,7 @@ In controlled head-to-head testing (local 95B generator audited by 5 local model
 - **Cross-Model & Co-Resident Support:** Configure named reviewer presets, switch models live mid-session, and keep co-resident local models warm in memory across turns (optional `llama-swap` switchboard integration).
 - **Configurable Rounds:** Defaults to `1` review → fix round per turn (toggleable to `2` live via `/critic rounds 2`).
 - **On-Demand Deep Escalation:** `/critic deep [paths...]` and `/deep-plan [--go] <task>` for escalated reviews or architectural plans with a stronger model.
-- **Safe Guards:** No-ops in non-interactive / print / eval runs, prevents infinite critic ↔ fixer loops, and cleanly cancels child process trees on abort or exit.
+- **Safe Guards:** No-ops in non-interactive / print / eval runs, prevents infinite critic ↔ fixer loops, defers auto-review while OMP to-dos or queued follow-ups are still open (reviewing once over the full diff when all to-dos finish), and cleanly cancels child process trees on abort or exit.
 
 ---
 
@@ -51,6 +51,8 @@ mkdir -p ~/.omp/agent/extensions
 curl -fsSL https://raw.githubusercontent.com/ashe-wb/fresh-critic/main/extensions/omp/fresh-critic.ts \
   -o ~/.omp/agent/extensions/fresh-critic.ts
 ```
+
+> **Tip for continuous multi-step to-do execution:** Keep `todo.reminders: true` in `~/.omp/agent/config.yml` (OMP's default). `fresh-critic` automatically defers auto-review while any to-dos remain open (`critic:wait(N todo)`), preserves the baseline diff across continuations, and runs one full review once all to-dos are complete. If you manually trigger `/critic now` or `/critic deep` mid-list and it fails, the Fixer prompt preserves your existing to-do list and resumes remaining open items after applying fixes.
 
 ---
 
@@ -145,7 +147,7 @@ See [`examples/fresh-critic.local-coresident.json`](./examples/fresh-critic.loca
 | `/critic reload` | Reload `fresh-critic.json` without restarting the session |
 | `/deep-plan [--go] <task>` | Run `deepModel` in read-only mode to produce an implementation plan |
 
-The status bar shows the live state at a glance: `critic:auto(muse)`, `critic:muse (t3/16)…`, `critic:auto(muse,r2)`, or `critic:off`.
+The status bar shows the live state at a glance: `critic:auto(muse)`, `critic:wait(3 todo)`, `critic:muse (t3/16)…`, `critic:auto(muse,r2)`, or `critic:off`.
 
 ---
 

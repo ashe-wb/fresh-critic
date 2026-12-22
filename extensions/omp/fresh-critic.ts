@@ -81,6 +81,55 @@ interface CriticResult {
 	aborted?: boolean;
 }
 
+interface OpenTodoItem {
+	phase: string;
+	content: string;
+	status: string;
+}
+
+const TRIVIAL_CONTINUE_RE = /^(continue|go on|keep going|proceed|resume|next|carry on|go ahead)[.!\s]*$/i;
+
+function getOpenTodos(ctx: ExtensionContext): OpenTodoItem[] {
+	try {
+		const branch = ctx.sessionManager?.getBranch?.();
+		if (!Array.isArray(branch)) return [];
+		for (let i = branch.length - 1; i >= 0; i--) {
+			const entry = branch[i] as any;
+			let phases: any;
+			if (entry?.type === "custom" && entry.customType === "user_todo_edit") {
+				phases = entry.data?.phases;
+			} else if (entry?.type === "message") {
+				const msg = entry.message;
+				if (
+					msg?.role === "toolResult" &&
+					msg.toolName === "todo" &&
+					!msg.isError &&
+					msg.details?.op !== "view"
+				) {
+					phases = msg.details?.phases;
+				}
+			}
+			if (!Array.isArray(phases)) continue;
+			const open: OpenTodoItem[] = [];
+			for (const ph of phases) {
+				const phaseName = typeof ph?.name === "string" && ph.name.trim() ? ph.name.trim() : "Tasks";
+				if (!Array.isArray(ph?.tasks)) continue;
+				for (const task of ph.tasks) {
+					const st = String(task?.status || "");
+					if (st === "pending" || st === "in_progress" || st === "blocked") {
+						const content = typeof task?.content === "string" ? task.content.trim() : "";
+						if (content) open.push({ phase: phaseName, content, status: st === "blocked" ? "pending" : st });
+					}
+				}
+			}
+			return open;
+		}
+	} catch {
+		// Fall back cleanly if sessionManager is unavailable.
+	}
+	return [];
+}
+
 const SKIP_DIRS = new Set([
 	".git",
 	"__pycache__",
@@ -871,16 +920,28 @@ function buildDeepPlanPrompt(task: string): string {
 	].join("\n");
 }
 
-function buildFixerPrompt(criticReport: string, hasCodeChanges: boolean): string {
+function buildFixerPrompt(criticReport: string, hasCodeChanges: boolean, openTodos: OpenTodoItem[] = []): string {
+	const hasOpenTodos = openTodos.length > 0;
+	const todoLines = hasOpenTodos
+		? [
+				"- Do NOT overwrite or reset the existing to-do list (`todo(init)`); preserve all remaining open to-dos.",
+				"- Immediately after verifying the critic fix(es), continue executing the remaining open to-do item(s) continuously until all are complete (do NOT stop and wait for the user to say continue):",
+				...openTodos.slice(0, 12).map((t) => `  - [${t.status}] (${t.phase}) ${t.content}`),
+				...(openTodos.length > 12 ? [`  - ... (${openTodos.length - 12} more open to-do item(s))`] : []),
+			]
+		: [];
+
 	if (hasCodeChanges) {
 		return [
 			"An independent fresh-context code reviewer found concrete bug(s) in your solution.",
 			"Instructions:",
-			"- Fix ONLY the verified issue(s) reported below without breaking any existing working behavior.",
+			hasOpenTodos
+				? "- First, fix the verified issue(s) reported below without breaking any existing working behavior."
+				: "- Fix ONLY the verified issue(s) reported below without breaking any existing working behavior.",
 			"- Reproduce and verify each reported issue passes after your fix, and re-run the relevant test suite.",
 			"- Preserve all required written analysis/explanations from your previous answer; never drop prose sections when updating code.",
 			"- Leave no temporary/throwaway test files behind.",
-			"- End with a concise summary of what you fixed and verified.",
+			...(hasOpenTodos ? todoLines : ["- End with a concise summary of what you fixed and verified."]),
 			"",
 			`## Fresh-Context Critic Findings\n${criticReport}`,
 		].join("\n");
@@ -888,6 +949,7 @@ function buildFixerPrompt(criticReport: string, hasCodeChanges: boolean): string
 	return [
 		"An independent fresh-context reviewer found inaccuracies or omissions in your previous answer.",
 		"Re-check the workspace files/logs to verify the reviewer's findings, then provide the corrected, complete answer (preserving all required written sections from your previous answer).",
+		...todoLines,
 		"",
 		`## Fresh-Context Critic Findings\n${criticReport}`,
 	].join("\n");
@@ -1188,6 +1250,8 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 	let lastStopReason = "";
 	let fixingThisTurn = false;
 	let pendingFixerLaunch = false;
+	let deferredForTodos = false;
+	let lastDeferredTodoCount = 0;
 	let activeAbort: AbortController | null = null;
 	let activeKind: "critic" | "deep-critic" | "deep-plan" | null = null;
 	let activeModelSpec: string | undefined;
@@ -1387,15 +1451,24 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 					return;
 				}
 
+				const openTodos = getOpenTodos(ctx);
 				ctx.ui.notify(
-					`✗ ${label}: FAIL (${fmtSecs(result.elapsedMs)} · ${result.turns}t) → launching Fixer`,
+					openTodos.length > 0
+						? `✗ ${label}: FAIL (${fmtSecs(result.elapsedMs)} · ${result.turns}t) → launching Fixer (then resuming ${openTodos.length} open to-do${openTodos.length === 1 ? "" : "s"})`
+						: `✗ ${label}: FAIL (${fmtSecs(result.elapsedMs)} · ${result.turns}t) → launching Fixer`,
 					"warning",
 				);
-				roundCount = isManual ? maxRounds : currentRound;
+				if (openTodos.length > 0) {
+					// Preserve end-of-todo-list auto-review once all remaining to-dos finish.
+					deferredForTodos = true;
+					roundCount = 0;
+				} else {
+					roundCount = isManual ? maxRounds : currentRound;
+				}
 				fixingThisTurn = true;
 				pendingFixerLaunch = true;
 				try {
-					await pi.sendUserMessage(buildFixerPrompt(result.report, diff.changed.length > 0), {
+					await pi.sendUserMessage(buildFixerPrompt(result.report, diff.changed.length > 0, openTodos), {
 						deliverAs: "followUp",
 					});
 				} catch (err) {
@@ -1512,7 +1585,33 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 			});
 	};
 
+	const resetTurnTracking = () => {
+		runGeneration += 1;
+		roundCount = 0;
+		currentUserPrompt = "";
+		preSnapshot = null;
+		touchedFiles = new Set<string>();
+		lastAssistantText = "";
+		lastStopReason = "";
+		fixingThisTurn = false;
+		pendingFixerLaunch = false;
+		deferredForTodos = false;
+		lastDeferredTodoCount = 0;
+	};
+
 	pi.on("session_start", async (_event, ctx) => {
+		updateStatus(ctx);
+	});
+
+	pi.on("session_switch", async (_event, ctx) => {
+		void cancelActiveWork({ unload: false });
+		resetTurnTracking();
+		updateStatus(ctx);
+	});
+
+	pi.on("session_clear", async (_event, ctx) => {
+		void cancelActiveWork({ unload: false });
+		resetTurnTracking();
 		updateStatus(ctx);
 	});
 
@@ -1530,9 +1629,25 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 		}
 		if (event.reason === "prompt" && event.prompt?.trim()) {
 			void cancelActiveWork({ nextModelSpec: getModelSpec(ctx) });
+			const incomingPrompt = event.prompt.trim();
+			const openTodos = getOpenTodos(ctx);
+			if ((deferredForTodos || TRIVIAL_CONTINUE_RE.test(incomingPrompt)) && openTodos.length > 0 && preSnapshot && currentUserPrompt) {
+				// Continuing a deferred multi-todo run: preserve baseline snapshot, touched files, and original task context.
+				runGeneration += 1;
+				lastAssistantText = "";
+				lastStopReason = "";
+				fixingThisTurn = false;
+				if (!TRIVIAL_CONTINUE_RE.test(incomingPrompt)) {
+					currentUserPrompt = `${currentUserPrompt}\n\nFollow-up instruction:\n${incomingPrompt}`.slice(0, 8_000);
+				}
+				updateStatus(ctx);
+				return;
+			}
 			runGeneration += 1;
 			roundCount = 0;
-			currentUserPrompt = event.prompt.trim();
+			deferredForTodos = false;
+			lastDeferredTodoCount = 0;
+			currentUserPrompt = incomingPrompt;
 			touchedFiles = new Set<string>();
 			lastAssistantText = "";
 			lastStopReason = "";
@@ -1567,7 +1682,34 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 	pi.on("agent_end", async (event, ctx) => {
 		if (!ctx.hasUI || mode === "off") return;
 		if (event.willContinue || event.awaitingAsyncWork) return;
+		if (ctx.hasPendingMessages?.()) return;
 		if (lastStopReason === "aborted" || lastStopReason === "error") return;
+
+		const openTodos = getOpenTodos(ctx);
+		if (openTodos.length > 0) {
+			if (fixingThisTurn) fixingThisTurn = false;
+			if (!currentUserPrompt) return;
+			const diff = computeWorkspaceDiff(ctx.cwd, preSnapshot, touchedFiles);
+			if (mode === "auto" && diff.changed.length === 0) return;
+			const shouldNotify = !deferredForTodos || openTodos.length !== lastDeferredTodoCount;
+			deferredForTodos = true;
+			lastDeferredTodoCount = openTodos.length;
+			updateStatus(ctx, `critic:wait(${openTodos.length} todo)`);
+			if (shouldNotify) {
+				ctx.ui.notify(
+					`⏸ Critic deferred (${openTodos.length} open to-do${openTodos.length === 1 ? "" : "s"} remaining) — will review once all to-dos finish (or run /critic now)`,
+					"info",
+				);
+			}
+			return;
+		}
+
+		if (deferredForTodos) {
+			deferredForTodos = false;
+			lastDeferredTodoCount = 0;
+			updateStatus(ctx);
+		}
+
 		if (fixingThisTurn) {
 			fixingThisTurn = false;
 			if (roundCount >= maxRounds) return;
@@ -1718,7 +1860,12 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 				return;
 			}
 			const target = getActiveCriticTarget(ctx);
-			const state = activeAbort ? `${activeKind || "reviewing"}…` : mode;
+			const openTodos = getOpenTodos(ctx);
+			const state = activeAbort
+				? `${activeKind || "reviewing"}…`
+				: deferredForTodos && openTodos.length > 0
+					? `${mode} (deferred: ${openTodos.length} open todo${openTodos.length === 1 ? "" : "s"})`
+					: mode;
 			const lastLine = lastResult
 				? `Last: ${lastResult.verdict}${lastResult.reviewer ? ` [${lastResult.reviewer}]` : ""} (${fmtSecs(lastResult.elapsedMs)}, ${lastResult.turns}t)`
 				: "Last: none";
