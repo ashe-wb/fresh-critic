@@ -12,8 +12,9 @@
  *  3. Concise Prompt + Conditional Guard Hint: keeps the audit prompt concise
  *     (avoiding bloated checklists that trigger <think> spirals) and injects one
  *     15-word guard hint ONLY when auth/expiry/numeric code is touched.
- *  4. Turn-Cap Discipline & Honest Verdicts: MAX_CRITIC_TURNS=16, explicit
- *     INCOMPLETE warning if the Critic hits its cap without VERDICT.
+ *  4. Turn-Cap Discipline & Honest Verdicts: default MAX_CRITIC_TURNS=16
+ *     (configurable via `/critic turns`, `fresh-critic.json`, or `FRESH_CRITIC_MAX_TURNS`),
+ *     explicit INCOMPLETE warning if the Critic hits its cap without VERDICT.
  *  5. Cross-Model / Co-Resident Review & On-Demand Deep Escalation:
  *     Configured via `~/.pi/agent/fresh-critic.json` (or `FRESH_CRITIC_*` env vars):
  *     - `/critic model <preset|spec>` Switch reviewer live (e.g. local co-resident or cloud model)
@@ -27,18 +28,19 @@
  *  - Kills the child cleanly if the user aborts (Escape) or runs `/critic stop`.
  *
  * Commands:
- *  /critic                         Show status, active reviewer, rounds & last verdict
- *  /critic auto                    Review turns that modify files (default)
- *  /critic always                  Review every completed turn (including read-only analysis)
- *  /critic off                     Disable auto-review for this session
- *  /critic model [preset|spec]     Switch reviewer (configured preset, `self`, or `provider/id`)
- *  /critic rounds [1|2]            Set max audit->fix rounds per turn (default: 1)
- *  /critic now [paths...]          Run active reviewer immediately
- *  /critic deep [paths...]         Run Deep Critic on configured `deepModel`
- *  /critic stop                    Cancel an in-flight manual Critic or Deep Plan (keeps co-resident reviewer warm)
- *  /critic unload                  Cancel & unload reviewer model from optional switchboard
- *  /critic reload                  Reload `fresh-critic.json` config without restarting
- *  /deep-plan [--go] <task>        Run Deep Architect (`deepModel`) to produce a plan
+ *  /critic                               Show status, active reviewer, rounds, turns & last verdict
+ *  /critic auto                          Review turns that modify files (default)
+ *  /critic always                        Review every completed turn (including read-only analysis)
+ *  /critic off                           Disable auto-review for this session
+ *  /critic model [preset|spec]           Switch reviewer (configured preset, `self`, or `provider/id`)
+ *  /critic rounds [1|2]                  Set max audit->fix rounds per turn (default: 1)
+ *  /critic turns [N|default]             Set max reviewer turns per review (default: 16, range: 1-100)
+ *  /critic now [--turns N] [paths...]    Run active reviewer immediately
+ *  /critic deep [--turns N] [paths...]   Run Deep Critic on configured `deepModel`
+ *  /critic stop                          Cancel an in-flight manual Critic or Deep Plan (keeps co-resident reviewer warm)
+ *  /critic unload                        Cancel & unload reviewer model from optional switchboard
+ *  /critic reload                        Reload `fresh-critic.json` config without restarting
+ *  /deep-plan [--go] <task>              Run Deep Architect (`deepModel`) to produce a plan
  */
 
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
@@ -112,6 +114,18 @@ const SKIP_DIRS = new Set([
 const CRITIC_TRACE_LOG = path.join(os.tmpdir(), "fresh-critic-last.log");
 const DEFAULT_CONFIG_PATH = path.join(os.homedir(), ".pi", "agent", "fresh-critic.json");
 const MAX_INLINE_CHARS = 120_000;
+const DEFAULT_MAX_CRITIC_TURNS = 16;
+const MIN_CRITIC_TURNS = 1;
+const MAX_CRITIC_TURNS_LIMIT = 100;
+
+function parseTurnsLimit(raw?: string | number | null): number | null {
+	if (raw === undefined || raw === null) return null;
+	const trimmed = String(raw).trim();
+	if (!/^\d+$/.test(trimmed)) return null;
+	const n = Number.parseInt(trimmed, 10);
+	if (!Number.isFinite(n) || n < MIN_CRITIC_TURNS || n > MAX_CRITIC_TURNS_LIMIT) return null;
+	return n;
+}
 
 interface CriticPresetConfig {
 	spec: string;
@@ -124,6 +138,7 @@ interface CriticConfig {
 	defaultMode: CriticMode;
 	defaultReviewer: string;
 	maxRounds: number;
+	maxTurns: number;
 	deepModel: string;
 	deepLabel: string;
 	deepThinkingLevel: string;
@@ -159,6 +174,9 @@ function loadCriticConfig(): CriticConfig {
 	const defaultMode: CriticMode = rawMode === "always" || rawMode === "off" ? rawMode : "auto";
 	const rawRounds = Number.parseInt(String(process.env.FRESH_CRITIC_ROUNDS || raw.maxRounds || "1"), 10);
 	const maxRounds = Number.isFinite(rawRounds) && rawRounds >= 1 && rawRounds <= 2 ? rawRounds : 1;
+	const maxTurns =
+		parseTurnsLimit(process.env.FRESH_CRITIC_MAX_TURNS ?? process.env.FRESH_CRITIC_TURNS ?? raw.maxTurns) ??
+		DEFAULT_MAX_CRITIC_TURNS;
 
 	const deepModel = String(process.env.FRESH_CRITIC_DEEP_MODEL || raw.deepModel || "").trim();
 	const deepLabel = String(raw.deepLabel || (deepModel ? shortModelLabel(deepModel) : "Deep")).trim();
@@ -193,6 +211,7 @@ function loadCriticConfig(): CriticConfig {
 		defaultMode,
 		defaultReviewer,
 		maxRounds,
+		maxTurns,
 		deepModel,
 		deepLabel,
 		deepThinkingLevel,
@@ -302,7 +321,6 @@ const MAX_FILE_BYTES = 200_000;
 const MAX_DIFF_CHARS = 18_000;
 const MAX_INLINE_FILE_CHARS = 90_000;
 const MAX_PREGATE_FINDINGS = 8;
-const MAX_CRITIC_TURNS = 16;
 const MAX_PLAN_TURNS = 12;
 const CRITIC_TIMEOUT_MS = 600_000;
 const DEEP_CRITIC_TIMEOUT_MS = 900_000;
@@ -767,14 +785,30 @@ function runStaticPreGate(cwd: string, changed: string[]): string[] {
 	return findings;
 }
 
+function getProbeBudgetGuidance(maxTurns: number): { toolCap: number; suffix: string } {
+	if (maxTurns <= 1) {
+		return { toolCap: 0, suffix: " (hard limit: 1 turn — do not call tools)" };
+	}
+	if (maxTurns === DEFAULT_MAX_CRITIC_TURNS) {
+		return { toolCap: 6, suffix: "" };
+	}
+	const toolCap =
+		maxTurns < DEFAULT_MAX_CRITIC_TURNS
+			? Math.max(1, Math.min(6, maxTurns - 1))
+			: Math.max(6, Math.floor(maxTurns * 0.75));
+	return { toolCap, suffix: `; hard limit: ${maxTurns} turns` };
+}
+
 function buildCriticPrompt(
 	cwd: string,
 	taskPrompt: string,
 	diff: DiffSummary,
 	actorAnswer: string,
 	maxInlineChars = MAX_INLINE_CHARS,
+	maxTurns = DEFAULT_MAX_CRITIC_TURNS,
 ): { prompt: string; preGateCount: number; inlineCount: number } {
 	const boundedTask = taskPrompt.slice(0, 8_000);
+	const { toolCap, suffix: turnLimitSuffix } = getProbeBudgetGuidance(maxTurns);
 	if (diff.changed.length > 0) {
 		const inline = collectInlineChangedFiles(cwd, diff.changed, maxInlineChars);
 		const preGate = runStaticPreGate(cwd, diff.changed);
@@ -789,11 +823,18 @@ function buildCriticPrompt(
 		const combinedForHint = `${diff.diffText}\n${inline.combinedText}`;
 		const needsAuthNumericHint = AUTH_NUMERIC_HINT_RE.test(combinedForHint);
 
+		const probeRule =
+			toolCap === 0
+				? inline.embeddedPaths.size > 0
+					? "- Changed source files are embedded inline below with line numbers — do not call any tools (hard limit: 1 turn); produce your explicit VERDICT directly."
+					: "- Do not call any tools (hard limit: 1 turn); evaluate from the diff and context below and produce your explicit VERDICT directly."
+				: inline.embeddedPaths.size > 0
+					? `- Changed source files are embedded inline below with line numbers — do not re-read them with tools. Keep bash verification probes focused (<= ${toolCap} tool ${toolCap === 1 ? "call" : "calls"}${turnLimitSuffix}) so you always finish with an explicit VERDICT before the turn limit.`
+					: `- Read the modified files carefully against every requirement in the original task and keep probes focused (<= ${toolCap} tool ${toolCap === 1 ? "call" : "calls"}${turnLimitSuffix}).`;
+
 		const rules = [
 			"- Do NOT modify or create any repository files (run inline probes via bash if testing).",
-			inline.embeddedPaths.size > 0
-				? "- Changed source files are embedded inline below with line numbers — do not re-read them with tools. Keep bash verification probes focused (<= 6 tool calls) so you always finish with an explicit VERDICT before the turn limit."
-				: "- Read the modified files carefully against every requirement in the original task and keep probes focused (<= 6 tool calls).",
+			probeRule,
 			"- Actively try to break the implementation on boundary inputs, state transitions, retries/duplicates, invalid/untrusted inputs, and concurrency/persistence.",
 			"- Only report FAIL if you have an empirically verified failure or a clear, undeniable violation of the task spec.",
 			"- Keep FAIL reports concise: at most 5 high-signal blockers (no style nits or filler) so the Fixer stays focused and does not overthink.",
@@ -847,12 +888,17 @@ function buildCriticPrompt(
 		};
 	}
 
+	const readOnlyToolLine =
+		toolCap === 0
+			? "Do NOT modify or create any files. Do not call tools (hard limit: 1 turn) and end directly with an explicit verdict."
+			: `Do NOT modify or create any files. Keep tool calls focused (<= ${toolCap}${turnLimitSuffix}) and always end with an explicit verdict.`;
+
 	return {
 		prompt: [
 			"You are an independent, skeptical reviewer starting in a fresh context.",
 			"The task appears to be a read-only analysis/investigation with no code edits.",
 			"Verify the key factual claims in the Actor's answer directly against the workspace files/logs.",
-			"Do NOT modify or create any files. Keep tool calls focused (<= 6) and always end with an explicit verdict.",
+			readOnlyToolLine,
 			"Begin your final message with `VERDICT: PASS` if all key claims are accurate and complete, or `VERDICT: FAIL` followed by the exact inaccuracies or omissions backed by file evidence.",
 			"",
 			`## Original Task\n${boundedTask}`,
@@ -1165,6 +1211,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 	let mode: CriticMode = criticConfig.defaultMode;
 	let criticChoice = criticConfig.defaultReviewer;
 	let maxRounds = criticConfig.maxRounds;
+	let maxCriticTurns = criticConfig.maxTurns;
 	let roundCount = 0;
 	let currentUserPrompt = "";
 	let preSnapshot: WorkspaceSnapshot | null = null;
@@ -1240,7 +1287,8 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 		}
 		const target = getActiveCriticTarget(ctx);
 		const roundTag = maxRounds > 1 ? `,r${maxRounds}` : "";
-		ctx.ui.setStatus("fresh-critic", ctx.ui.theme.fg("dim", `critic:${mode}(${target.key}${roundTag})`));
+		const turnTag = maxCriticTurns !== DEFAULT_MAX_CRITIC_TURNS ? `,t${maxCriticTurns}` : "";
+		ctx.ui.setStatus("fresh-critic", ctx.ui.theme.fg("dim", `critic:${mode}(${target.key}${roundTag}${turnTag})`));
 	};
 
 	pi.registerEntryRenderer<CriticEntryData>(ENTRY_TYPE, (entry, _options, theme) => {
@@ -1344,6 +1392,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 		if (mode === "auto" && diff.changed.length === 0) return;
 
 		const currentRound = roundCount + 1;
+		const effectiveMaxTurns = maxCriticTurns;
 		const target = getActiveCriticTarget(ctx);
 		const modelSpec = target.spec;
 		const { prompt: criticPrompt, preGateCount, inlineCount } = buildCriticPrompt(
@@ -1352,6 +1401,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 			diff,
 			lastAssistantText,
 			target.inlineChars,
+			effectiveMaxTurns,
 		);
 		const rawThinking = ctx.thinkingLevel;
 		const thinkingLevel = rawThinking === "xhigh" || rawThinking === "max" ? "high" : rawThinking;
@@ -1361,6 +1411,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 			`${diff.changed.length}f`,
 			inlineCount > 0 ? `${inlineCount} inline` : "",
 			preGateCount > 0 ? `${preGateCount} pre-gate` : "",
+			effectiveMaxTurns !== DEFAULT_MAX_CRITIC_TURNS ? `max ${effectiveMaxTurns}t` : "",
 		]
 			.filter(Boolean)
 			.join(", ");
@@ -1391,7 +1442,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 				modelSpec,
 				thinkingLevel,
 				prompt: criticPrompt,
-				maxTurns: MAX_CRITIC_TURNS,
+				maxTurns: effectiveMaxTurns,
 				timeoutMs: CRITIC_TIMEOUT_MS,
 				signal: controller.signal,
 				onTurn: (turn, max) => updateStatus(ctx, `critic:${target.key} ${roundPrefix}(t${turn}/${max})…`),
@@ -1480,7 +1531,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("critic", {
-		description: "Fresh-Context Critic: /critic [auto|always|off|model|rounds|now|deep|stop|unload|reload]",
+		description: "Fresh-Context Critic: /critic [auto|always|off|model|rounds|turns|now|deep|stop|unload|reload]",
 		handler: async (args, ctx) => {
 			const tokens = (args || "").trim().split(/\s+/).filter(Boolean);
 			const sub = (tokens[0] || "").toLowerCase();
@@ -1489,17 +1540,21 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 			if (sub === "auto" || sub === "always" || sub === "off") {
 				mode = sub;
 				updateStatus(ctx);
-				ctx.ui.notify(`Critic mode: ${mode} (reviewer: ${getActiveCriticTarget(ctx).label}, rounds: ${maxRounds})`, "info");
+				ctx.ui.notify(
+					`Critic mode: ${mode} (reviewer: ${getActiveCriticTarget(ctx).label}, rounds: ${maxRounds}, turns: ${maxCriticTurns})`,
+					"info",
+				);
 				return;
 			}
 			if (sub === "reload") {
 				criticConfig = loadCriticConfig();
 				criticChoice = criticConfig.defaultReviewer;
 				maxRounds = criticConfig.maxRounds;
+				maxCriticTurns = criticConfig.maxTurns;
 				updateStatus(ctx);
 				const resolved = getActiveCriticTarget(ctx);
 				ctx.ui.notify(
-					`Reloaded fresh-critic config → reviewer: ${resolved.label} (${resolved.spec || "current"}), rounds: ${maxRounds}`,
+					`Reloaded fresh-critic config → reviewer: ${resolved.label} (${resolved.spec || "current"}), rounds: ${maxRounds}, turns: ${maxCriticTurns}`,
 					"info",
 				);
 				return;
@@ -1538,6 +1593,34 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 				maxRounds = n;
 				updateStatus(ctx);
 				ctx.ui.notify(`Critic max rounds per turn → ${maxRounds}`, "info");
+				return;
+			}
+			if (sub === "turns" || sub === "max-turns") {
+				const raw = rest[0]?.trim();
+				if (!raw) {
+					ctx.ui.notify(
+						`Critic max turns per review: ${maxCriticTurns} (usage: /critic turns <${MIN_CRITIC_TURNS}-${MAX_CRITIC_TURNS_LIMIT}|default>)`,
+						"info",
+					);
+					return;
+				}
+				if (raw.toLowerCase() === "default" || raw.toLowerCase() === "reset") {
+					maxCriticTurns = criticConfig.maxTurns;
+					updateStatus(ctx);
+					ctx.ui.notify(`Critic max turns per review → ${maxCriticTurns} (default)`, "info");
+					return;
+				}
+				const n = parseTurnsLimit(raw);
+				if (n === null) {
+					ctx.ui.notify(
+						`Invalid turns value. Use \`/critic turns <${MIN_CRITIC_TURNS}-${MAX_CRITIC_TURNS_LIMIT}>\` or \`/critic turns default\`.`,
+						"warning",
+					);
+					return;
+				}
+				maxCriticTurns = n;
+				updateStatus(ctx);
+				ctx.ui.notify(`Critic max turns per review → ${maxCriticTurns}`, "info");
 				return;
 			}
 			if (sub === "stop") {
@@ -1590,6 +1673,33 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 					);
 					return;
 				}
+				let thinkingOverride: string | undefined;
+				let maxTurnsOverride: number | undefined;
+				const targets: string[] = [];
+				for (let i = 0; i < rest.length; i++) {
+					const tok = rest[i];
+					if (tok === "--high") {
+						thinkingOverride = "high";
+					} else if (tok === "--low") {
+						thinkingOverride = "low";
+					} else if (tok === "--medium") {
+						thinkingOverride = "medium";
+					} else if (tok === "--turns" || tok.startsWith("--turns=")) {
+						const rawVal = tok === "--turns" ? rest[++i] : tok.slice("--turns=".length);
+						const parsed = parseTurnsLimit(rawVal);
+						if (parsed === null) {
+							ctx.ui.notify(
+								`Invalid --turns value. Use an integer between ${MIN_CRITIC_TURNS} and ${MAX_CRITIC_TURNS_LIMIT}.`,
+								"warning",
+							);
+							return;
+						}
+						maxTurnsOverride = parsed;
+					} else {
+						targets.push(tok);
+					}
+				}
+				const effectiveMaxTurns = maxTurnsOverride ?? maxCriticTurns;
 				const target = getActiveCriticTarget(ctx, isDeep);
 				const targetModelSpec = target.spec;
 				manualReviewRunning = true;
@@ -1597,22 +1707,6 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 				activeAbort = controller;
 				activeModelSpec = targetModelSpec;
 				try {
-					let thinkingOverride: string | undefined;
-					const targets = rest.filter((tok) => {
-						if (tok === "--high") {
-							thinkingOverride = "high";
-							return false;
-						}
-						if (tok === "--low") {
-							thinkingOverride = "low";
-							return false;
-						}
-						if (tok === "--medium") {
-							thinkingOverride = "medium";
-							return false;
-						}
-						return true;
-					});
 					const rawThinking = thinkingOverride || (isDeep ? criticConfig.deepThinkingLevel : ctx.thinkingLevel);
 					const effectiveThinking =
 						!thinkingOverride && (rawThinking === "xhigh" || rawThinking === "max") ? "high" : rawThinking;
@@ -1633,12 +1727,14 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 						diff,
 						lastAssistantText,
 						target.inlineChars,
+						effectiveMaxTurns,
 					);
 					const fileWord = diff.changed.length === 1 ? "file" : "files";
 					const metaBits = [
 						`${diff.changed.length} ${fileWord}`,
 						inlineCount > 0 ? `${inlineCount} inline` : "",
 						preGateCount > 0 ? `${preGateCount} pre-gate` : "",
+						effectiveMaxTurns !== DEFAULT_MAX_CRITIC_TURNS ? `max ${effectiveMaxTurns}t` : "",
 					]
 						.filter(Boolean)
 						.join(", ");
@@ -1659,7 +1755,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 						modelSpec: targetModelSpec,
 						thinkingLevel: effectiveThinking,
 						prompt: criticPrompt,
-						maxTurns: MAX_CRITIC_TURNS,
+						maxTurns: effectiveMaxTurns,
 						timeoutMs: isDeep ? DEEP_CRITIC_TIMEOUT_MS : CRITIC_TIMEOUT_MS,
 						signal: controller.signal,
 						onTurn: (turn, max) =>
@@ -1684,8 +1780,12 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 						reviewer: target.label,
 					};
 					if (!result.explicit) {
+						const incompleteSuffix =
+							result.turns >= effectiveMaxTurns
+								? ` — hit ${effectiveMaxTurns}t limit, raise with /critic turns <N>`
+								: "";
 						ctx.ui.notify(
-							`⚠ ${label}: INCOMPLETE (no explicit VERDICT after ${result.turns}t · ${fmtSecs(result.elapsedMs)})`,
+							`⚠ ${label}: INCOMPLETE (no explicit VERDICT after ${result.turns}t · ${fmtSecs(result.elapsedMs)})${incompleteSuffix}`,
 							"warning",
 						);
 						return;
@@ -1719,7 +1819,7 @@ export default function freshCriticExtension(pi: ExtensionAPI) {
 				? `Last: ${lastResult.verdict}${lastResult.reviewer ? ` [${lastResult.reviewer}]` : ""} (${fmtSecs(lastResult.elapsedMs)}, ${lastResult.turns}t)`
 				: "Last: none";
 			ctx.ui.notify(
-				`Critic: ${mode} | Reviewer: ${target.label} (${target.spec || "current"}) | Rounds: ${maxRounds} | ${lastLine} | /critic [auto|always|off|model|rounds|now|deep|stop|unload|reload]`,
+				`Critic: ${mode} | Reviewer: ${target.label} (${target.spec || "current"}) | Rounds: ${maxRounds} | Turns: ${maxCriticTurns} | ${lastLine} | /critic [auto|always|off|model|rounds|turns|now|deep|stop|unload|reload]`,
 				"info",
 			);
 		},

@@ -24,7 +24,7 @@ In controlled head-to-head testing (local 95B generator audited by 5 local model
 - **Inline-First Context Bundling:** Embeds line-numbered changed non-test source files inline (bounded per reviewer context budget) so the critic skips redundant `read` turns and spends its turns running verification probes.
 - **Zero-Token Deterministic Pre-Gate (<2s):** Runs `py_compile`, a fast built-in static bug-trap scanner (falsy-zero expiry, non-finite float / `bool`-as-`int` guards, non-constant-time secret comparison, SQLite nullable partition `IS`, unclamped backoff), and optional `.venv/bin/ruff`.
 - **Cross-Model & Co-Resident Support:** Configure named reviewer presets, switch models live mid-session, and keep co-resident local models warm in memory across turns (optional `llama-swap` switchboard integration).
-- **Configurable Rounds:** Defaults to `1` review → fix round per turn (toggleable to `2` live via `/critic rounds 2`).
+- **Configurable Rounds & Turn Limit:** Defaults to `1` review → fix round per turn (`/critic rounds 2`) and `16` reviewer turns per review (adjustable live via `/critic turns <1-100|default>` or one-shot `--turns <N>` on `/critic now` / `/critic deep`).
 - **On-Demand Deep Escalation:** `/critic deep [paths...]` and `/deep-plan [--go] <task>` for escalated reviews or architectural plans with a stronger model.
 - **Safe Guards:** No-ops in non-interactive / print / eval runs, prevents infinite critic ↔ fixer loops, defers auto-review while OMP to-dos or queued follow-ups are still open (reviewing once over the full diff when all to-dos finish), and cleanly cancels child process trees on abort or exit.
 
@@ -72,6 +72,7 @@ See [`examples/fresh-critic.cloud-frontier.json`](./examples/fresh-critic.cloud-
   "defaultMode": "auto",
   "defaultReviewer": "frontier",
   "maxRounds": 1,
+  "maxTurns": 16,
   "deepModel": "anthropic/claude-opus-4-6",
   "deepLabel": "Claude-Opus",
   "deepThinkingLevel": "high",
@@ -95,6 +96,7 @@ See [`examples/fresh-critic.local-coresident.json`](./examples/fresh-critic.loca
   "defaultMode": "auto",
   "defaultReviewer": "muse",
   "maxRounds": 1,
+  "maxTurns": 16,
   "deepModel": "sushi/STRML/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
   "deepLabel": "DeepSeek-1214",
   "deepThinkingLevel": "medium",
@@ -125,6 +127,7 @@ See [`examples/fresh-critic.local-coresident.json`](./examples/fresh-critic.loca
 | `FRESH_CRITIC_MODEL` | Override `defaultReviewer` (preset name or `provider/model-id`) |
 | `FRESH_CRITIC_DEEP_MODEL` | Override `deepModel` for `/critic deep` and `/deep-plan` |
 | `FRESH_CRITIC_ROUNDS` | Override default `maxRounds` (`1` or `2`) |
+| `FRESH_CRITIC_MAX_TURNS` | Override default `maxTurns` for the reviewer (`1`–`100`, default: `16`) |
 | `FRESH_CRITIC_SWITCHBOARD_URL` | Override optional switchboard base URL |
 | `PI_BIN` / `OMP_BIN` | Explicit path to the `pi` or `omp` CLI binary |
 
@@ -134,20 +137,21 @@ See [`examples/fresh-critic.local-coresident.json`](./examples/fresh-critic.loca
 
 | Command | Action |
 | --- | --- |
-| `/critic` | Show mode, active reviewer, max rounds, and last verdict |
+| `/critic` | Show mode, active reviewer, max rounds, max turns, and last verdict |
 | `/critic auto` | Auto-review completed turns that modified files (default) |
 | `/critic always` | Auto-review every completed turn (including read-only analysis) |
 | `/critic off` | Disable auto-review for the current session |
 | `/critic model [preset\|provider/id]` | Switch reviewer model live (or list configured presets) |
 | `/critic rounds [1\|2]` | Set max audit → fix rounds per turn (default: `1`) |
-| `/critic now [paths...] [--low\|--medium\|--high]` | Trigger a manual review immediately |
-| `/critic deep [paths...] [--low\|--medium\|--high]` | Escalate review to configured `deepModel` |
+| `/critic turns [1-100\|default]` | Set max reviewer turns per review (default: `16`; alias: `max-turns`) |
+| `/critic now [paths...] [--low\|--medium\|--high] [--turns N]` | Trigger a manual review immediately |
+| `/critic deep [paths...] [--low\|--medium\|--high] [--turns N]` | Escalate review to configured `deepModel` |
 | `/critic stop` | Cancel an in-flight review (keeps co-resident reviewer warm) |
 | `/critic unload` | Cancel and unload the reviewer from your optional switchboard |
 | `/critic reload` | Reload `fresh-critic.json` without restarting the session |
 | `/deep-plan [--go] <task>` | Run `deepModel` in read-only mode to produce an implementation plan |
 
-The status bar shows the live state at a glance: `critic:auto(muse)`, `critic:wait(3 todo)`, `critic:muse (t3/16)…`, `critic:auto(muse,r2)`, or `critic:off`.
+The status bar shows the live state at a glance: `critic:auto(muse)`, `critic:wait(3 todo)`, `critic:muse (t3/16)…`, `critic:auto(muse,r2,t24)`, or `critic:off`.
 
 ---
 

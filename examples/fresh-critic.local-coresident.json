@@ -2,6 +2,7 @@
   "defaultMode": "auto",
   "defaultReviewer": "muse",
   "maxRounds": 1,
+  "maxTurns": 16,
   "deepModel": "sushi/STRML/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
   "deepLabel": "DeepSeek-1214",
   "deepThinkingLevel": "medium",

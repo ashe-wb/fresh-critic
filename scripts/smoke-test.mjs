@@ -78,10 +78,28 @@ async function testExtension(relPath, configPath) {
 	await cmds.critic.handler("model", ctx);
 	await cmds.critic.handler("rounds 2", ctx);
 	await cmds.critic.handler("rounds 1", ctx);
+	await cmds.critic.handler("turns", ctx);
+	assert.match(notices.at(-1), /16/, `${relPath}: default turns should be 16`);
+	await cmds.critic.handler("turns 24", ctx);
+	assert.match(notices.at(-1), /24/, `${relPath}: /critic turns 24 should confirm 24`);
+	assert.match(statuses.at(-1), /,t24\)/, `${relPath}: status should show ,t24`);
+	await cmds.critic.handler("turns 0", ctx);
+	assert.match(notices.at(-1), /Invalid turns value/, `${relPath}: /critic turns 0 should warn`);
+	await cmds.critic.handler("turns 12abc", ctx);
+	assert.match(notices.at(-1), /Invalid turns value/, `${relPath}: /critic turns 12abc should warn`);
+	await cmds.critic.handler("now --turns bad", ctx);
+	assert.match(notices.at(-1), /Invalid --turns value/, `${relPath}: /critic now --turns bad should warn`);
+	await cmds.critic.handler("turns default", ctx);
+	assert.match(notices.at(-1), /16/, `${relPath}: /critic turns default should reset to 16`);
+	await cmds.critic.handler("max-turns 8", ctx);
+	assert.match(statuses.at(-1), /,t8\)/, `${relPath}: /critic max-turns 8 should show ,t8`);
+	await cmds.critic.handler("reload", ctx);
+	assert.match(notices.at(-1), /turns: 16/, `${relPath}: /critic reload should restore turns: 16`);
 	await cmds.critic.handler("off", ctx);
 	await cmds.critic.handler("auto", ctx);
 
-	assert.ok(notices.length >= 6, `${relPath}: expected notices from /critic commands`);
+	assert.ok(notices.length >= 14, `${relPath}: expected notices from /critic commands`);
+	assert.match(notices[0], /Turns: 16/, `${relPath}: bare /critic status should include Turns: 16`);
 	if (configPath.includes("local-coresident")) {
 		assert.match(notices[0], /Muse-30B/, `${relPath}: local config should select Muse-30B`);
 		assert.equal(statuses.at(-1), "critic:auto(muse)");
@@ -280,4 +298,117 @@ echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","c
 }
 
 await testOmpTodoDeferral();
+
+// Verify /critic turns and --turns actually enforce the reviewer subprocess turn limit
+async function testTurnLimitControl() {
+	process.env.FRESH_CRITIC_CONFIG = localExample;
+	const fullPath = path.join(ROOT, "extensions/omp/fresh-critic.ts");
+	const src = fs.readFileSync(fullPath, "utf8");
+	const js = stripTypeScriptTypes(src, { mode: "strip" });
+	const mod = new vm.SourceTextModule(js, { identifier: "extensions/omp/fresh-critic.ts:turn-limit" });
+
+	await mod.link(async (specifier) => {
+		if (specifier.startsWith("node:")) {
+			const m = await import(specifier);
+			const keys = Object.keys(m);
+			return new vm.SyntheticModule(keys, function () {
+				for (const k of keys) this.setExport(k, m[k]);
+			});
+		}
+		return new vm.SyntheticModule(["Text"], function () {
+			this.setExport("Text", class Text {});
+		});
+	});
+	await mod.evaluate();
+
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fc-smoke-turns-"));
+	const fakeOmp = path.join(tmpDir, "fake-omp-turns.sh");
+	fs.writeFileSync(
+		fakeOmp,
+		`#!/bin/sh
+for i in 1 2 3 4 5; do
+  echo '{"type":"message_end","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"text","text":"probing turn '$i'"}]}}'
+  sleep 0.05
+done
+`,
+		{ mode: 0o755 },
+	);
+
+	const handlers = new Map();
+	const cmds = {};
+	const notices = [];
+	const statuses = [];
+	const fakePi = {
+		on(name, fn) {
+			if (!handlers.has(name)) handlers.set(name, []);
+			handlers.get(name).push(fn);
+		},
+		registerCommand(name, def) {
+			cmds[name] = def;
+		},
+		getThinkingLevel: () => "medium",
+		async sendUserMessage() {},
+		sendMessage() {},
+	};
+
+	mod.namespace.default(fakePi);
+
+	const ctx = {
+		hasUI: true,
+		cwd: tmpDir,
+		model: { provider: "test", id: "main-model" },
+		ui: {
+			setStatus(_k, v) {
+				statuses.push(v);
+			},
+			notify(m) {
+				notices.push(m);
+			},
+			theme: { fg: (_c, s) => s },
+		},
+	};
+	const emit = async (name, ev) => {
+		for (const fn of handlers.get(name) || []) await fn(ev, ctx);
+	};
+
+	const prevOmpBin = process.env.OMP_BIN;
+	try {
+		process.env.OMP_BIN = fakeOmp;
+		await cmds.critic.handler("turns 2", ctx);
+		notices.length = 0;
+		statuses.length = 0;
+		await cmds.critic.handler("now", ctx);
+		await new Promise((r) => setTimeout(r, 400));
+		assert.ok(
+			statuses.some((s) => s.includes("(t2/2)")),
+			`Expected status to track t2/2, got: ${JSON.stringify(statuses)}`,
+		);
+		assert.ok(
+			notices.some((n) => n.includes("INCOMPLETE") && n.includes("after 2t") && n.includes("hit 2t limit")),
+			`Expected INCOMPLETE at 2t limit, got: ${JSON.stringify(notices)}`,
+		);
+
+		notices.length = 0;
+		statuses.length = 0;
+		await cmds.critic.handler("now --turns 3", ctx);
+		await new Promise((r) => setTimeout(r, 500));
+		assert.ok(
+			statuses.some((s) => s.includes("(t3/3)")),
+			`Expected one-shot --turns 3 status t3/3, got: ${JSON.stringify(statuses)}`,
+		);
+		assert.ok(
+			notices.some((n) => n.includes("INCOMPLETE") && n.includes("after 3t") && n.includes("hit 3t limit")),
+			`Expected INCOMPLETE at 3t limit, got: ${JSON.stringify(notices)}`,
+		);
+
+		await emit("session_shutdown", {});
+		console.log("PASS extensions/omp/fresh-critic.ts (turn-limit-control)");
+	} finally {
+		if (prevOmpBin === undefined) delete process.env.OMP_BIN;
+		else process.env.OMP_BIN = prevOmpBin;
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+}
+
+await testTurnLimitControl();
 console.log("All smoke tests passed.");

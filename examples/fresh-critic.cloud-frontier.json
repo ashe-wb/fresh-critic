@@ -2,6 +2,7 @@
   "defaultMode": "auto",
   "defaultReviewer": "frontier",
   "maxRounds": 1,
+  "maxTurns": 16,
   "deepModel": "anthropic/claude-opus-4-6",
   "deepLabel": "Claude-Opus",
   "deepThinkingLevel": "high",
